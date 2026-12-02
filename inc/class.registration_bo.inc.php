@@ -279,7 +279,8 @@ class registration_bo extends Api\Storage\Tracking
 		$registration['timestamp'] = time();
 		$registration['account_lid'] = null;
 		$registration['password'] = null;
-		//	$result = self::$so->save($registration);
+		// store it, so the code can not be used again and the record shows it as registered
+		self::$so->save($registration);
 
 		// Run post confirmation code
 		if($registration['post_confirm_hook'])

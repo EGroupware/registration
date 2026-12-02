@@ -33,6 +33,7 @@ class registration_ui
 		'lost_username'	=> true,
 		'config'	=> true,
 		'confirm'	=> true,
+		'login'	=> true,
 	);
 
 	protected $expiry = 2; // hours
@@ -55,7 +56,12 @@ class registration_ui
 	/**
 	 * View registration details (when link from contact is clicked)
 	 *
+	 * Only admins and users who can read the registration's contact may view it, never the anonymous
+	 * user of registration/index.php. Only the fields the template shows are sent to the client: the
+	 * register_code is the confirmation / password-reset token and must never leave the server.
+	 *
 	 * @param content
+	 * @throws Api\Exception\NoPermission\Record if the registration does not exist or the user may not view it
 	 */
 	public function view($content = array())
 	{
@@ -64,6 +70,14 @@ class registration_ui
 		if(!$reg_id) return lang('Missing registration');
 
 		$registration = registration_bo::read($reg_id);
+
+		// same exception for an unknown id and a denied one, to not tell which ids exist
+		if(!$registration || $GLOBALS['egw']->acl->check('anonymous', 1, 'phpgwapi') ||
+			empty($GLOBALS['egw_info']['user']['apps']['admin']) && (empty($registration['contact_id']) ||
+				!(new Api\Contacts())->check_perms(Acl::READ, $registration['contact_id'])))
+		{
+			throw new Api\Exception\NoPermission\Record();
+		}
 
 		if($content && $registration['status'] == registration_bo::PENDING && $GLOBALS['egw_info']['user']['apps']['admin'])
 		{
@@ -117,9 +131,12 @@ class registration_ui
 		$registration['msg'] = $msg;
 		$preserv['reg_id'] = $reg_id;
 
+		// only what the template shows, eTemplate sends all content to the client
+		$data = array_intersect_key($registration, array_flip(['status', 'ip', 'timestamp', 'timestamp_label', 'links', 'no_actions', 'msg']));
+
 		$GLOBALS['egw_info']['flags']['app_header'] = lang('registration');
 		$template = new Etemplate('registration.view');
-		$template->exec('registration.registration_ui.view', $registration,$sel_options,[],$preserv);
+		$template->exec('registration.registration_ui.view', $data,$sel_options,[],$preserv);
 	}
 
 	/**
@@ -275,13 +292,7 @@ class registration_ui
 
 		if($account_ok)
 		{
-			$readonlys['__ALL__'] = true;
-			Api\Cache::setSession('login', 'referer', $GLOBALS['egw_info']['server']['webserver_url'] .
-			'/login.php?domain=' . $GLOBALS['egw_info']['user']['domain'] . '&cd=' .
-			$msg ?? lang('Registration pending')
-			);
-			Api\Session::egw_setcookie('last_loginid', $registration['account_lid'], time() + 1209600); /* For 2 weeks */
-			Api\Framework::redirect($GLOBALS['egw_info']['server']['webserver_url'] . "/logout.php");
+			self::login_redirect(lang('account registration').': '.($msg ?: lang('Registration pending')), $registration['account_lid'] ?? null);
 		}
 
 		Api\Translation::add_app('addressbook');
@@ -311,7 +322,7 @@ class registration_ui
 		$data = array();
 		if ($content['gologin'])
 		{
-			return Egw::redirect_link('/logout.php');
+			self::login_redirect();
 		}
 		// Deal with incoming
 		if($content && $content['email'])
@@ -380,7 +391,7 @@ class registration_ui
 		}
 		if ($content['gologin'])
 		{
-			return Egw::redirect_link('/logout.php');
+			self::login_redirect();
 		}
 		if($content && $content['username'])
 		{
@@ -460,7 +471,7 @@ class registration_ui
 					// No need to keep this record
 					registration_bo::delete($content['reg_id']);
 
-					return Egw::redirect_link('/login.php', array('cd' => lang('Your password was changed.')));
+					self::login_redirect(lang('Your password was changed.'), $GLOBALS['egw']->accounts->id2name($account_id) ?: null);
 				}
 			}
 			catch (Exception $e)
@@ -492,20 +503,60 @@ class registration_ui
 
         $register_code = ($_GET['confirm'] && preg_match('/^[0-9a-zA-Z]{40}$/', $_GET['confirm'])) ? $_GET['confirm'] : false;
 
-		if($register_code && registration_bo::confirm($register_code))
+		$account_lid = null;
+		if($register_code && ($registration = registration_bo::confirm($register_code)))
 		{
 			$msg = lang('Registration complete');
+			// an account registration links the new account's contact
+			if (!empty($registration['contact_id']) &&
+				($account_id = $GLOBALS['egw']->accounts->name2id($registration['contact_id'], 'person_id')))
+			{
+				$account_lid = $GLOBALS['egw']->accounts->id2name($account_id) ?: null;
+			}
 		}
 		else
 		{
 			$msg = lang('Unable to process confirmation.');
 		}
-		// delete cookies to NOT use link-registry of anonymous user stored in session
-		Api\Session::egw_setcookie(Api\Session::EGW_SESSION_NAME);
-		Api\Session::egw_setcookie('kp3');
-		Api\Session::egw_setcookie(Api\Session::EGW_DOMAIN_NAME);
+		self::login_redirect(lang('Confirm registration') . ': ' . $msg, $account_lid);
+	}
 
-		Egw::redirect_link('/login.php',array( 'cd' => lang('Confirm registration') . ': ' . $msg));
+	/**
+	 * "Go back to login" of the registration pages
+	 */
+	public function login()
+	{
+		self::login_redirect();
+	}
+
+	/**
+	 * End the anonymous session and redirect to the login page, showing a message
+	 *
+	 * Every request to registration/index.php without a session creates a session of the anonymous user, which
+	 * sets the "last_loginid" cookie the login page prefills the username from. So it is set to the given
+	 * account, or removed, to not offer the anonymous user's name.
+	 * The session of a real (not anonymous) user is left alone, so a link can not log anyone out.
+	 *
+	 * @param string $msg ='' message to show on the login page
+	 * @param ?string $account_lid =null username to prefill on the login page, null for none
+	 * @return never
+	 */
+	protected static function login_redirect(string $msg='', ?string $account_lid=null)
+	{
+		if ($GLOBALS['egw']->acl->check('anonymous', 1, 'phpgwapi'))
+		{
+			$GLOBALS['egw']->session->destroy(Api\Session::get_sessionid(), Api\Session::get_request('kp3'));
+
+			// delete cookies to NOT use link-registry of anonymous user stored in session
+			Api\Session::egw_setcookie(Api\Session::EGW_SESSION_NAME);
+			Api\Session::egw_setcookie('kp3');
+			Api\Session::egw_setcookie(Api\Session::EGW_DOMAIN_NAME);
+			Api\Session::egw_setcookie('last_loginid', (string)$account_lid, $account_lid ? time() + 1209600 : 0);	// 2 weeks
+		}
+		Egw::redirect_link('/login.php', array_filter([
+			'domain' => $GLOBALS['egw_info']['user']['domain'],
+			'cd' => $msg,
+		]));
 	}
 
 	/**
